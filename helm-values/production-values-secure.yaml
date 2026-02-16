@@ -1,0 +1,336 @@
+# N8N Production Helm Values Configuration (Secure)
+# This file contains all required N8N configurations for production deployment
+# Reference: 8gears/n8n-helm-chart v0.27.0 + N8N v2.7.4 LTS
+
+global:
+  imageRegistry: ""
+
+image:
+  repository: n8nio/n8n
+  tag: "2.7.4"
+  pullPolicy: IfNotPresent
+
+replicaCount: 2
+
+# Security Context & Pod Configuration
+podAnnotations:
+  prometheus.io/scrape: "true"
+  prometheus.io/port: "5678"
+  prometheus.io/path: "/metrics"
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  fsGroup: 1000
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: false
+  runAsNonRoot: true
+  runAsUser: 1000
+  capabilities:
+    drop:
+      - ALL
+
+# Resource Limits & Requests
+resources:
+  limits:
+    cpu: 2000m
+    memory: 2Gi
+  requests:
+    cpu: 500m
+    memory: 512Mi
+
+# Environment Variables via Helm Values
+env:
+  # Core N8N Configuration
+  - name: N8N_HOST
+    valueFrom:
+      configMapKeyRef:
+        name: n8n-config
+        key: n8n-host
+
+  - name: N8N_PORT
+    value: "5678"
+
+  - name: N8N_PROTOCOL
+    value: "https"
+
+  - name: NODE_ENV
+    value: "production"
+
+  - name: WEBHOOK_URL
+    valueFrom:
+      configMapKeyRef:
+        name: n8n-config
+        key: webhook-url
+
+  # Encryption (from Azure Key Vault via SecretProviderClass)
+  - name: N8N_ENCRYPTION_KEY
+    valueFrom:
+      secretKeyRef:
+        name: keyvault-n8n-secrets
+        key: N8N_ENCRYPTION_KEY
+
+  # Database Configuration
+  - name: DB_TYPE
+    value: "postgresdb"
+
+  - name: DB_POSTGRESDB_HOST
+    valueFrom:
+      secretKeyRef:
+        name: keyvault-n8n-secrets
+        key: DB_POSTGRESDB_HOST
+
+  - name: DB_POSTGRESDB_PORT
+    value: "5432"
+
+  - name: DB_POSTGRESDB_DATABASE
+    valueFrom:
+      secretKeyRef:
+        name: keyvault-n8n-secrets
+        key: DB_POSTGRESDB_DATABASE
+
+  - name: DB_POSTGRESDB_USER
+    valueFrom:
+      secretKeyRef:
+        name: keyvault-n8n-secrets
+        key: DB_POSTGRESDB_USER
+
+  - name: DB_POSTGRESDB_PASSWORD
+    valueFrom:
+      secretKeyRef:
+        name: keyvault-n8n-secrets
+        key: DB_POSTGRESDB_PASSWORD
+
+  - name: DB_POSTGRESDB_SSL
+    value: "true"
+
+  # Queue Mode Configuration (BullMQ)
+  - name: QUEUE_MODE_ACTIVE
+    value: "true"
+
+  - name: QUEUE_BULL_REDIS_HOST
+    valueFrom:
+      secretKeyRef:
+        name: keyvault-n8n-secrets
+        key: REDIS_HOST
+
+  - name: QUEUE_BULL_REDIS_PORT
+    value: "6379"
+
+  - name: QUEUE_BULL_REDIS_PASSWORD
+    valueFrom:
+      secretKeyRef:
+        name: keyvault-n8n-secrets
+        key: REDIS_PASSWORD
+
+  - name: QUEUE_BULL_REDIS_SSL
+    value: "true"
+
+  # External Execution Configuration
+  - name: GENERIC_FUNCTION_ALLOW_EXTERNAL_MODULES
+    value: "false"
+
+  # Execution Timeout
+  - name: N8N_EXECUTION_TIMEOUT
+    value: "3600"
+
+  - name: N8N_MAX_PAYLOAD_SIZE_MB
+    value: "100"
+
+  # Binary Data Handler (Azure Storage)
+  - name: EXTERNAL_DATA_STORAGE
+    value: "s3"
+
+  - name: EXTERNAL_DATA_STORAGE_S3_BUCKET
+    valueFrom:
+      configMapKeyRef:
+        name: n8n-config
+        key: s3-bucket
+
+  - name: EXTERNAL_DATA_STORAGE_S3_REGION
+    value: "eastus"
+
+  - name: EXTERNAL_DATA_STORAGE_S3_ENDPOINT
+    valueFrom:
+      configMapKeyRef:
+        name: n8n-config
+        key: s3-endpoint
+
+  - name: EXTERNAL_DATA_STORAGE_S3_ACCESS_KEY
+    valueFrom:
+      secretKeyRef:
+        name: keyvault-n8n-secrets
+        key: AWS_S3_ACCESS_KEY
+
+  - name: EXTERNAL_DATA_STORAGE_S3_SECRET_KEY
+    valueFrom:
+      secretKeyRef:
+        name: keyvault-n8n-secrets
+        key: AWS_S3_SECRET_KEY
+
+  # User Management
+  - name: N8N_BASIC_AUTH_ACTIVE
+    value: "true"
+
+  - name: N8N_BASIC_AUTH_USER
+    valueFrom:
+      secretKeyRef:
+        name: keyvault-n8n-secrets
+        key: N8N_BASIC_AUTH_USER
+
+  - name: N8N_BASIC_AUTH_PASSWORD
+    valueFrom:
+      secretKeyRef:
+        name: keyvault-n8n-secrets
+        key: N8N_BASIC_AUTH_PASSWORD
+
+  # Logging Configuration
+  - name: LOG_LEVEL
+    value: "info"
+
+  - name: LOG_OUTPUT
+    value: "console"
+
+  # Metrics & Monitoring
+  - name: N8N_METRICS_ENABLED
+    value: "true"
+
+  - name: N8N_METRICS_PREFIX
+    value: "n8n_"
+
+# Persistent Volume for Executables/Scripts
+persistence:
+  enabled: true
+  storageClass: "azurefile"
+  size: 10Gi
+  accessMode: ReadWriteMany
+  mountPath: /home/node/.n8n
+
+# Service Configuration
+service:
+  type: ClusterIP
+  port: 5678
+  targetPort: 5678
+  annotations:
+    prometheus.io/scrape: "true"
+    prometheus.io/port: "5678"
+
+# Ingress Configuration
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/rate-limit: "100"
+  hosts:
+    - host: "n8n.example.com"
+      paths:
+        - path: /
+          pathType: Prefix
+  tls:
+    - secretName: n8n-tls
+      hosts:
+        - "n8n.example.com"
+
+# Health Checks
+livenessProbe:
+  httpGet:
+    path: /healthz
+    port: 5678
+    scheme: HTTP
+  initialDelaySeconds: 30
+  periodSeconds: 10
+  timeoutSeconds: 5
+  failureThreshold: 3
+
+readinessProbe:
+  httpGet:
+    path: /healthz
+    port: 5678
+    scheme: HTTP
+  initialDelaySeconds: 15
+  periodSeconds: 5
+  timeoutSeconds: 3
+  failureThreshold: 3
+
+# Pod Disruption Budget
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+# Service Account
+serviceAccount:
+  create: true
+  name: n8n
+  annotations:
+    azure.workload.identity/client-id: "${AZURE_CLIENT_ID}"
+
+# Node Affinity & Pod Affinity
+affinity:
+  podAntiAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          labelSelector:
+            matchExpressions:
+              - key: app
+                operator: In
+                values:
+                  - n8n
+          topologyKey: kubernetes.io/hostname
+
+# Tolerations
+tolerations: []
+
+# Worker Configuration (Queue Mode)
+worker:
+  enabled: true
+  replicaCount: 3
+  resources:
+    limits:
+      cpu: 1500m
+      memory: 1Gi
+    requests:
+      cpu: 250m
+      memory: 256Mi
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 1
+
+# Webhook Configuration
+webhook:
+  enabled: true
+  replicaCount: 2
+  resources:
+    limits:
+      cpu: 1000m
+      memory: 512Mi
+    requests:
+      cpu: 200m
+      memory: 256Mi
+
+# Volume Mounts for Key Vault Secrets
+volumeMounts:
+  - name: secrets-store
+    mountPath: "/mnt/secrets-store"
+    readOnly: true
+
+volumes:
+  - name: secrets-store
+    csi:
+      driver: secrets-store.csi.k8s.io
+      readOnly: true
+      volumeAttributes:
+        secretProviderClass: "azure-keyvault"
+
+# Node Selector (preferred node pool)
+nodeSelector:
+  workload: n8n
+
+# Restart Policy
+restartPolicy: Always

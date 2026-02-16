@@ -1,0 +1,382 @@
+trigger:
+  - main
+  - develop
+
+pr:
+  - main
+  - develop
+
+variables:
+  AZURE_SUBSCRIPTION_ID: "$(SUBSCRIPTION_ID)"
+  AZURE_RESOURCE_GROUP: "n8n-prod-rg"
+  AZURE_AKS_CLUSTER: "n8n-prod-aks"
+  AZURE_CONTAINER_REGISTRY: "n8nprodacr"
+  DOCKER_IMAGE_NAME: "n8n"
+  DOCKER_IMAGE_TAG: "$(Build.BuildNumber)"
+  HELM_VERSION: "3.10.0"
+
+stages:
+  - stage: SAST_Security_Scan
+    displayName: "Static Analysis & Security Scanning"
+    jobs:
+      - job: CodeAnalysis
+        displayName: "Code Security Analysis"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - task: UseDotNet@2
+            displayName: "Install .NET for SonarQube"
+            inputs:
+              version: "6.0.x"
+
+          - task: SonarCloudPrepare@1
+            displayName: "Prepare SonarCloud"
+            inputs:
+              SonarCloud: "SonarCloud"
+              organization: "$(SONARCLOUD_ORG)"
+              scannerMode: "CLI"
+              configMode: "manual"
+              cliProjectKey: "n8n-production"
+
+          - task: Bash@3
+            displayName: "Run SAST Scanning"
+            inputs:
+              targetType: "inline"
+              script: |
+                echo "🔍 Running static analysis..."
+                npm audit --audit-level=high || true
+
+                # Trivy file scanning
+                curl -sfL https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh | sh -s -- -b /usr/local/bin
+                trivy fs . --severity HIGH,CRITICAL
+            continueOnError: true
+
+          - task: SonarCloudAnalyze@1
+            displayName: "Run SonarCloud Analysis"
+
+          - task: SonarCloudPublish@1
+            displayName: "Publish SonarCloud Results"
+
+      - job: DependencyCheck
+        displayName: "Dependency Vulnerability Check"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - task: Bash@3
+            displayName: "Check Dependencies"
+            inputs:
+              targetType: "inline"
+              script: |
+                echo "🔐 Checking dependencies for vulnerabilities..."
+
+                # NPM audit
+                npm install --legacy-peer-deps
+                npm audit --production --json > npm-audit.json || true
+
+                # Safety (Python)
+                pip install safety
+                safety check --json || true
+
+          - task: PublishBuildArtifacts@1
+            displayName: "Publish Scan Results"
+            inputs:
+              pathToPublish: "npm-audit.json"
+              artifactName: "dependency-scan"
+
+      - job: SecretScanning
+        displayName: "Secret & Credential Scanning"
+        pool:
+          vmImage: "ubuntu-latest"
+        steps:
+          - task: Bash@3
+            displayName: "Scan for Secrets"
+            inputs:
+              targetType: "inline"
+              script: |
+                echo "🔒 Scanning for exposed secrets..."
+
+                # TruffleHog
+                pip install truffleHog
+                truffleHog filesystem . --json > secrets-scan.json || true
+
+                # GitGuardian
+                pip install gitguardian-py
+                echo "Manual review in Azure DevOps > Repository > Security"
+
+          - task: Bash@3
+            displayName: "Validate No Secrets in Code"
+            inputs:
+              targetType: "inline"
+              script: |
+                # Reject if .env or secrets found in commit
+                if git diff HEAD~1 | grep -iE 'password|token|secret|key.*='; then
+                  echo "❌ ERROR: Secrets detected in code!"
+                  exit 1
+                fi
+                echo "✓ No secrets detected"
+
+---
+- stage: Build
+  displayName: "Build & Package"
+  dependsOn: SAST_Security_Scan
+  condition: succeeded()
+  jobs:
+    - job: BuildDocker
+      displayName: "Build Docker Image"
+      pool:
+        vmImage: "ubuntu-latest"
+      steps:
+        - task: Docker@2
+          displayName: "Build Docker Image"
+          inputs:
+            command: "build"
+            dockerfile: "Dockerfile"
+            tags: |
+              $(AZURE_CONTAINER_REGISTRY).azurecr.io/$(DOCKER_IMAGE_NAME):$(DOCKER_IMAGE_TAG)
+              $(AZURE_CONTAINER_REGISTRY).azurecr.io/$(DOCKER_IMAGE_NAME):latest
+            addPipelineData: false
+
+        - task: Bash@3
+          displayName: "Scan Docker Image (Trivy)"
+          inputs:
+            targetType: "inline"
+            script: |
+              echo "🔍 Scanning Docker image for vulnerabilities..."
+              trivy image $(AZURE_CONTAINER_REGISTRY).azurecr.io/$(DOCKER_IMAGE_NAME):$(DOCKER_IMAGE_TAG) \
+                --severity HIGH,CRITICAL \
+                --format sarif \
+                --output trivy-results.sarif
+
+        - task: PublishBuildArtifacts@1
+          displayName: "Publish Image Scan Results"
+          inputs:
+            pathToPublish: "trivy-results.sarif"
+            artifactName: "image-scan"
+
+    - job: LintHelm
+      displayName: "Lint Helm Chart"
+      pool:
+        vmImage: "ubuntu-latest"
+      steps:
+        - task: HelmInstaller@0
+          displayName: "Install Helm"
+          inputs:
+            helmVersion: $(HELM_VERSION)
+
+        - task: Bash@3
+          displayName: "Lint Helm Chart"
+          inputs:
+            targetType: "inline"
+            script: |
+              echo "📋 Linting Helm chart..."
+              helm lint helm-values/production-values-secure.yaml --strict
+
+              echo "📋 Validating Kubernetes manifests..."
+              helm template n8n 8gears/n8n -f helm-values/production-values-secure.yaml | \
+                kubeval --ignore-missing-schemas
+
+---
+- stage: Push
+  displayName: "Push Artifacts"
+  dependsOn: Build
+  condition: succeeded()
+  jobs:
+    - job: PushDocker
+      displayName: "Push Image to ACR"
+      pool:
+        vmImage: "ubuntu-latest"
+      steps:
+        - task: Docker@2
+          displayName: "Login to ACR"
+          inputs:
+            command: "login"
+            containerRegistry: "AzureContainerRegistry"
+
+        - task: Docker@2
+          displayName: "Push Image"
+          inputs:
+            command: "push"
+            repository: "$(AZURE_CONTAINER_REGISTRY).azurecr.io/$(DOCKER_IMAGE_NAME)"
+            tags: |
+              $(DOCKER_IMAGE_TAG)
+              latest
+
+    - job: PublishArtifacts
+      displayName: "Publish Helm Chart"
+      pool:
+        vmImage: "ubuntu-latest"
+      steps:
+        - task: PublishBuildArtifacts@1
+          displayName: "Publish Helm Values"
+          inputs:
+            pathToPublish: "helm-values"
+            artifactName: "helm-values"
+
+        - task: PublishBuildArtifacts@1
+          displayName: "Publish Kubernetes Manifests"
+          inputs:
+            pathToPublish: "kubernetes"
+            artifactName: "kubernetes-manifests"
+
+---
+- stage: Deploy_Staging
+  displayName: "Deploy to Staging"
+  dependsOn: Push
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/develop'))
+  jobs:
+    - deployment: DeployStaging
+      displayName: "Deploy to Staging Cluster"
+      pool:
+        vmImage: "ubuntu-latest"
+      environment: "staging"
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+              - download: current
+                artifact: helm-values
+
+              - task: AzureCLI@2
+                displayName: "Get AKS Credentials"
+                inputs:
+                  azureSubscription: "$(AZURE_SUBSCRIPTION_ID)"
+                  scriptType: "bash"
+                  scriptLocation: "inlineScript"
+                  inlineScript: |
+                    az aks get-credentials \
+                      --resource-group $(AZURE_RESOURCE_GROUP) \
+                      --name $(AZURE_AKS_CLUSTER)
+
+              - task: HelmInstaller@0
+                displayName: "Install Helm"
+                inputs:
+                  helmVersion: $(HELM_VERSION)
+
+              - task: Bash@3
+                displayName: "Update Helm Dependencies"
+                inputs:
+                  targetType: "inline"
+                  script: "helm repo add 8gears https://8gears.container-registry.azurecr.io/helm/charts && helm repo update"
+
+              - task: Bash@3
+                displayName: "Deploy N8N to Staging"
+                inputs:
+                  targetType: "inline"
+                  script: |
+                    helm upgrade --install n8n 8gears/n8n \
+                      --namespace n8n \
+                      --create-namespace \
+                      -f $(Pipeline.Workspace)/helm-values/production-values-secure.yaml \
+                      --set image.tag=$(DOCKER_IMAGE_TAG) \
+                      --wait \
+                      --timeout 5m
+
+              - task: Bash@3
+                displayName: "Validate Deployment"
+                inputs:
+                  targetType: "inline"
+                  script: |
+                    echo "Waiting for pods to be ready..."
+                    kubectl rollout status deployment/n8n -n n8n --timeout=5m
+
+                    echo "Running health checks..."
+                    for i in {1..30}; do
+                      STATUS=$(kubectl get deployment n8n -n n8n -o jsonpath='{.status.conditions[?(@.type=="Available")].status}')
+                      if [ "$STATUS" = "True" ]; then
+                        echo "✓ Deployment healthy"
+                        exit 0
+                      fi
+                      echo "Waiting... ($i/30)"
+                      sleep 10
+                    done
+                    echo "❌ Deployment failed"
+                    exit 1
+
+---
+- stage: Deploy_Production
+  displayName: "Deploy to Production"
+  dependsOn: Deploy_Staging
+  condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+  jobs:
+    - deployment: ApproveProduction
+      displayName: "Production Approval Gate"
+      pool:
+        vmImage: "ubuntu-latest"
+      environment: "production"
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+              - script: echo "🚀 Ready for production deployment. Awaiting approval..."
+
+    - deployment: DeployProduction
+      displayName: "Deploy to Production"
+      dependsOn: ApproveProduction
+      pool:
+        vmImage: "ubuntu-latest"
+      environment: "production-deploy"
+      strategy:
+        runOnce:
+          deploy:
+            steps:
+              - download: current
+                artifact: helm-values
+
+              - task: AzureCLI@2
+                displayName: "Get AKS Credentials"
+                inputs:
+                  azureSubscription: "$(AZURE_SUBSCRIPTION_ID)"
+                  scriptType: "bash"
+                  scriptLocation: "inlineScript"
+                  inlineScript: |
+                    az aks get-credentials \
+                      --resource-group $(AZURE_RESOURCE_GROUP) \
+                      --name $(AZURE_AKS_CLUSTER)
+
+              - task: Bash@3
+                displayName: "Pre-Deployment Backup"
+                inputs:
+                  targetType: "inline"
+                  script: |
+                    echo "📦 Backing up current state..."
+                    bash scripts/backup-postgres.sh || true
+                    bash scripts/backup-helm-config.sh || true
+
+              - task: Bash@3
+                displayName: "Deploy to Production"
+                inputs:
+                  targetType: "inline"
+                  script: |
+                    helm upgrade n8n 8gears/n8n \
+                      --namespace n8n \
+                      -f $(Pipeline.Workspace)/helm-values/production-values-secure.yaml \
+                      --set image.tag=$(DOCKER_IMAGE_TAG) \
+                      --wait \
+                      --timeout 10m \
+                      --history-max 10
+
+              - task: Bash@3
+                displayName: "Post-Deployment Validation"
+                inputs:
+                  targetType: "inline"
+                  script: |
+                    echo "✅ Running post-deployment validation..."
+                    bash scripts/validate-deployment.sh || exit 1
+
+              - task: Bash@3
+                displayName: "Notify Deployment Success"
+                inputs:
+                  targetType: "inline"
+                  script: |
+                    curl -X POST "$(SLACK_WEBHOOK)" \
+                      -H 'Content-Type: application/json' \
+                      -d '{
+                        "text": "✅ N8N Production Deployed",
+                        "attachments": [{
+                          "color": "good",
+                          "fields": [
+                            {"title": "Version", "value": "$(DOCKER_IMAGE_TAG)"},
+                            {"title": "Timestamp", "value": "'$(date)'"}
+                          ]
+                        }]
+                      }'
